@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         SIMSync - Daily Update & Submission
 // @namespace    amazon-internal-tools
-// @version      1.0.0
+// @version      1.0.1
 // @description  SIMSync with automatic Anduril coverage mapping, audit calculations, compact header controls, daily SIM reminders, bubble-anchored panel positioning, and improved widget controls.
 // @match        https://anduril.cors.amazon.dev/v5*
 // @match        https://issues.amazon.com/issues/*
