@@ -1,8 +1,9 @@
+
 // ==UserScript==
 // @name         SIMSync - Daily Update & Submission
 // @namespace    amazon-internal-tools
-// @version      1.0.2
-// @description  SIMSync with automatic Anduril mapping, daily reminders, verified SIM comments and SharePoint compliance logging.
+// @version      1.2.0
+// @description  SIMSync with integrated multi-model queue, automatic Anduril mapping, verified SIM comments and SharePoint compliance logging.
 // @match        https://anduril.cors.amazon.dev/v5*
 // @match        https://issues.amazon.com/issues/*
 // @updateURL    https://raw.githubusercontent.com/Sachin09-stack/SIMSync/main/SIMSync.user.js
@@ -21,10 +22,11 @@
   const KEY = 'simsyncPendingComment';
   const DAILY_KEY = 'simsyncDailyState_v2';
   const LEGACY_DAILY_KEY = 'simsyncDailyState';
+  const QUEUE_KEY = 'simsyncDailyModelQueue_v2';
+
   const REMINDER_TIME = '16:30';
   const ID = 'simsync-widget';
 
-  // SharePoint Compliance Monitor configuration
   const SP_SITE = 'https://amazon.sharepoint.com/sites/SIMSync-SharePointConnectionTest';
   const SP_SUBMISSION_LIST = 'SIMSync%20-%20SharePoint%20Connection%20Test';
   const SP_ROSTER_LIST = 'SIMSync%20Associate%20Roster';
@@ -32,17 +34,35 @@
   const isAnduril = location.hostname === 'anduril.cors.amazon.dev';
   const isIssues = location.hostname === 'issues.amazon.com';
 
-  let panel, bubble;
+  // The SAVED list is displayed on this exact Anduril page.
+  const QUEUE_HOME_PATH = '/v5/task';
+
+  let panel = null;
+  let bubble = null;
   let reviewBubble = null;
   let reviewClosed = false;
   let currentTask = {};
+  let queueLoading = false;
+  let queueAdvancing = false;
+
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const clean = value => String(value ?? '').trim();
 
   // ---------------------------------------------------------
   // COMMON HELPERS
   // ---------------------------------------------------------
 
-  const $ = (selector, root = document) => root.querySelector(selector);
-  const clean = value => String(value ?? '').trim();
+  function element(tag, attrs = {}, text = '') {
+    const el = document.createElement(tag);
+
+    Object.entries(attrs).forEach(([key, value]) => {
+      if (key === 'className') el.className = value;
+      else el.setAttribute(key, value);
+    });
+
+    if (text !== '') el.textContent = text;
+    return el;
+  }
 
   function dateKey() {
     const d = new Date();
@@ -66,21 +86,483 @@
     return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
   }
 
-  function element(tag, attrs = {}, text = '') {
-    const el = document.createElement(tag);
-
-    Object.entries(attrs).forEach(([key, value]) => {
-      if (key === 'className') el.className = value;
-      else el.setAttribute(key, value);
-    });
-
-    if (text) el.textContent = text;
-    return el;
+  function getSimId(url) {
+    const match = clean(url).match(/\/issues\/([A-Za-z0-9_-]+)/i);
+    return match ? match[1] : '';
   }
 
   function setStatus(message) {
-    const el = $('#simsync-status');
-    if (el) el.textContent = message;
+    const status = $('#simsync-status');
+    if (status) status.textContent = message;
+  }
+
+  function queueStatus(message) {
+    const status = $('#simsync-queue-status');
+    if (status) status.textContent = message;
+  }
+
+  function isQueueHome() {
+    return isAnduril && location.pathname === QUEUE_HOME_PATH;
+  }
+
+  // ---------------------------------------------------------
+  // QUEUE STORAGE AND PROGRESS
+  // ---------------------------------------------------------
+
+  function getQueue() {
+    const queue = GM_getValue(QUEUE_KEY, null);
+    return queue && typeof queue === 'object' ? queue : null;
+  }
+
+  function saveQueue(queue) {
+    queue.updatedAt = Date.now();
+    GM_setValue(QUEUE_KEY, queue);
+    renderQueue();
+  }
+
+  function getNextQueueItem(queue = getQueue()) {
+    if (!queue?.active || !Array.isArray(queue.items)) return null;
+
+    return queue.items.find(item =>
+      item.status !== 'completed'
+    ) || null;
+  }
+
+  function getQueueItem(simId) {
+    const queue = getQueue();
+    return queue?.items?.find(item => item.simId === simId) || null;
+  }
+
+  function queueItemForCurrentTask() {
+    const queue = getQueue();
+    if (!queue?.active || !queue.items?.length) return null;
+
+    const taskSimId = getSimId(currentTask.sim_link);
+    const targetSimId = taskSimId || queue.currentSimId;
+
+    if (!targetSimId) return null;
+
+    return queue.items.find(item =>
+      item.simId === targetSimId &&
+      item.status !== 'completed'
+    ) || null;
+  }
+
+  function updateQueueItem(simId, changes) {
+    const queue = getQueue();
+    if (!queue?.items) return false;
+
+    const item = queue.items.find(entry => entry.simId === simId);
+    if (!item) return false;
+
+    Object.assign(item, changes);
+    saveQueue(queue);
+    return true;
+  }
+
+  function completeQueueItem(simId) {
+    const queue = getQueue();
+    if (!queue?.items) return;
+
+    const item = queue.items.find(entry => entry.simId === simId);
+    if (!item) return;
+
+    item.status = 'completed';
+    item.completedAt = new Date().toISOString();
+    item.message = 'SIM comment verified and SharePoint logging completed.';
+
+    const allCompleted = queue.items.every(
+      entry => entry.status === 'completed'
+    );
+
+    if (allCompleted) {
+      queue.active = false;
+      queue.completed = true;
+      queue.currentSimId = '';
+
+      GM_setValue(DAILY_KEY, {
+        date: dateKey(),
+        completed: true,
+        reminderShown: true
+      });
+    }
+
+    saveQueue(queue);
+    updateBubble();
+  }
+
+  function stopQueue() {
+    const queue = getQueue();
+
+    if (!queue?.active) {
+      queueStatus('There is no active queue.');
+      return;
+    }
+
+    if (!confirm('Stop the current queue? Completed models will remain completed.')) {
+      return;
+    }
+
+    queue.active = false;
+    queue.stopped = true;
+    queue.stoppedAt = new Date().toISOString();
+
+    queue.items.forEach(item => {
+      if (item.status === 'in_progress') {
+        item.status = 'pending';
+      }
+    });
+
+    saveQueue(queue);
+    queueStatus('Queue stopped. Completed models have been retained.');
+  }
+
+  // ---------------------------------------------------------
+  // READ SAVED MODELS FROM ANDURIL
+  // ---------------------------------------------------------
+
+
+function readSavedModels() {
+  const rows = [
+    ...document.querySelectorAll('tr[data-selection-item="item"]')
+  ];
+
+  const models = [];
+
+  rows.forEach(row => {
+    const cells = [...row.querySelectorAll('td')];
+
+    const simIdCell = clean(cells[0]?.innerText);
+    const associateLogin = clean(cells[3]?.innerText);
+    const status = clean(cells[4]?.innerText);
+    const modelName = clean(cells[15]?.innerText);
+
+    // Extract the SIM ID even when the cell contains extra text
+    // such as "D591389108 Transferred".
+    const simIdMatch = simIdCell.match(/\bD\d+\b/i);
+    const simId = simIdMatch ? simIdMatch[0] : '';
+
+    if (!simId) return;
+
+    const linkElement = cells[14]?.querySelector('a[href]');
+    const simLinkText = clean(cells[14]?.innerText);
+
+    const simLink = linkElement?.href ||
+      (simLinkText.match(/https:\/\/issues\.amazon\.com\/issues\/[A-Za-z0-9_-]+/i) || [])[0] ||
+      `https://issues.amazon.com/issues/${simId}`;
+
+    models.push({
+      simId,
+      associateLogin,
+      status,
+      simLink,
+      modelName: modelName || simId
+    });
+  });
+
+  // Remove duplicate SIM IDs.
+  return [...new Map(models.map(item => [item.simId, item])).values()];
+}
+
+
+  function clickSavedTab() {
+    const tab =
+      $('button[data-testid="SAVED"]') ||
+      [...document.querySelectorAll('button')].find(button =>
+        clean(button.innerText).toUpperCase() === 'SAVED'
+      );
+
+    if (tab && tab.getAttribute('aria-selected') !== 'true') {
+      tab.click();
+    }
+  }
+
+
+function openQueueItem(item) {
+  if (!item) return false;
+
+  const rows = [
+    ...document.querySelectorAll('tr[data-selection-item="item"]')
+  ];
+
+  // Match the SIM ID at the beginning of the first cell,
+  // even if Anduril adds "Transferred" after it.
+  const row = rows.find(candidate => {
+    const firstCell = clean(
+      candidate.querySelectorAll('td')[0]?.innerText
+    );
+
+    const match = firstCell.match(/^(D\d+)/i);
+    return match && match[1].toUpperCase() === item.simId.toUpperCase();
+  });
+
+  if (!row) return false;
+
+  const clickable =
+    row.querySelector('td strong.hover-pointer') ||
+    row.querySelector('td strong') ||
+    row.querySelector('td a');
+
+  if (!clickable) return false;
+
+  const queue = getQueue();
+  if (!queue?.active) return false;
+
+  const storedItem = queue.items.find(
+    entry => entry.simId === item.simId
+  );
+
+  if (!storedItem) return false;
+
+  storedItem.status = 'in_progress';
+  storedItem.message = 'Opening model...';
+
+  queue.currentSimId = item.simId;
+  queue.currentModelName = item.modelName;
+
+  GM_setValue(QUEUE_KEY, queue);
+  renderQueue();
+
+  clickable.click();
+
+  return true;
+}
+
+
+  async function loadSavedModels() {
+    if (queueLoading) return;
+
+    if (!isQueueHome()) {
+      queueStatus('Open the Anduril task page to load SAVED models.');
+      return;
+    }
+
+    queueLoading = true;
+    queueStatus('Loading SAVED models...');
+    const list = $('#simsync-queue-list');
+
+    if (list) list.replaceChildren();
+
+    clickSavedTab();
+
+    // Allow the SAVED table to finish rendering.
+    await new Promise(resolve => setTimeout(resolve, 1800));
+
+    const models = readSavedModels().filter(model =>
+      model.status.toUpperCase().includes('SAVED')
+    );
+
+    if (!models.length) {
+      queueStatus(
+        'No SAVED models were detected. Confirm the SAVED tab is selected and the table has loaded.'
+      );
+      queueLoading = false;
+      return;
+    }
+
+    const target = $('#simsync-queue-list');
+    if (!target) {
+      queueLoading = false;
+      return;
+    }
+
+    target.replaceChildren();
+
+    models.forEach(model => {
+      const label = element('label', { className: 'simsync-queue-choice' });
+      const checkbox = element('input', { type: 'checkbox' });
+
+      checkbox.dataset.model = JSON.stringify(model);
+
+      const copy = element('span');
+      copy.append(
+        element('strong', {}, model.modelName),
+        element('small', {}, `${model.simId} · ${model.associateLogin || 'Associate not shown'}`)
+      );
+
+      label.append(checkbox, copy);
+      target.append(label);
+    });
+
+    queueStatus(
+      `${models.length} SAVED model(s) loaded. Select the models you worked on today.`
+    );
+
+    queueLoading = false;
+  }
+
+  function startQueue() {
+    if (!isQueueHome()) {
+      queueStatus('Open the Anduril task page before starting the queue.');
+      return;
+    }
+
+    const selected = [
+      ...document.querySelectorAll('#simsync-queue-list input[type="checkbox"]:checked')
+    ];
+
+    const items = selected.map(input => {
+      try {
+        return {
+          ...JSON.parse(input.dataset.model),
+          status: 'pending',
+          message: 'Waiting',
+          completedAt: null
+        };
+      } catch {
+        return null;
+      }
+    }).filter(Boolean);
+
+    if (!items.length) {
+      alert('Please select at least one SAVED model.');
+      return;
+    }
+
+    const existing = getQueue();
+
+    if (existing?.active) {
+      if (!confirm('A queue is already active. Replace it with this new selection?')) {
+        return;
+      }
+    }
+
+    const queue = {
+      active: true,
+      completed: false,
+      stopped: false,
+      startedAt: new Date().toISOString(),
+      updatedAt: Date.now(),
+      currentSimId: '',
+      items
+    };
+
+    GM_setValue(QUEUE_KEY, queue);
+    renderQueue();
+
+    queueStatus(`${items.length} model(s) selected. Preparing the first model...`);
+
+    setTimeout(() => {
+      clickSavedTab();
+
+      setTimeout(() => {
+        const first = getNextQueueItem();
+
+        if (!first || !openQueueItem(first)) {
+          queueStatus(
+            'The first selected model could not be opened. Refresh SAVED models and try again.'
+          );
+        }
+      }, 1600);
+    }, 250);
+  }
+
+  function resumeQueueFromHome() {
+    if (!isQueueHome() || queueAdvancing) return;
+
+    const queue = getQueue();
+    if (!queue?.active) return;
+
+    const nextItem = getNextQueueItem(queue);
+    if (!nextItem) return;
+
+    // Do not repeatedly click the model if it is already opening.
+    if (
+      queue.currentSimId === nextItem.simId &&
+      nextItem.status === 'in_progress'
+    ) {
+      return;
+    }
+
+    queueAdvancing = true;
+    clickSavedTab();
+
+    setTimeout(() => {
+      const opened = openQueueItem(nextItem);
+
+      if (!opened) {
+        queueStatus(
+          `Could not find ${nextItem.modelName} in the SAVED table. Reload SAVED models and check whether it is still available.`
+        );
+      }
+
+      queueAdvancing = false;
+    }, 1600);
+  }
+
+  function advanceQueueFromTaskPage() {
+    if (!isAnduril || isQueueHome() || queueAdvancing) return;
+
+    const queue = getQueue();
+    if (!queue?.active || !queue.currentSimId) return;
+
+    const current = queue.items.find(item =>
+      item.simId === queue.currentSimId
+    );
+
+    if (!current || current.status !== 'completed') return;
+
+    const next = getNextQueueItem(queue);
+
+    if (!next) return;
+
+    queueAdvancing = true;
+
+    // Return to the correct Anduril task page to load the next SAVED model.
+    location.href = 'https://anduril.cors.amazon.dev/v5/task';
+  }
+
+  function renderQueue() {
+    const list = $('#simsync-queue-progress');
+    const summary = $('#simsync-queue-summary');
+
+    if (!list || !summary) return;
+
+    const queue = getQueue();
+    list.replaceChildren();
+
+    if (!queue?.items?.length) {
+      summary.textContent = 'No queue started yet.';
+      return;
+    }
+
+    const completed = queue.items.filter(
+      item => item.status === 'completed'
+    ).length;
+
+    const total = queue.items.length;
+    const remaining = total - completed;
+
+    summary.textContent = queue.active
+      ? `${completed} of ${total} completed · ${remaining} remaining`
+      : queue.completed
+        ? `All ${total} models completed`
+        : queue.stopped
+          ? `${completed} of ${total} completed · Queue stopped`
+          : `${completed} of ${total} completed`;
+
+    queue.items.forEach(item => {
+      const row = element('div', { className: 'simsync-queue-progress-row' });
+
+      const details = element('div', { className: 'simsync-queue-progress-copy' });
+      details.append(
+        element('strong', {}, item.modelName || item.simId),
+        element('small', {}, `${item.simId} · ${item.message || item.status}`)
+      );
+
+      const badge = element(
+        'span',
+        { className: `simsync-queue-badge ${item.status || 'pending'}` },
+        item.status === 'completed'
+          ? 'Completed'
+          : item.status === 'in_progress'
+            ? 'In progress'
+            : 'Pending'
+      );
+
+      row.append(details, badge);
+      list.append(row);
+    });
   }
 
   // ---------------------------------------------------------
@@ -106,9 +588,7 @@
           }
 
           try {
-            resolve(response.responseText
-              ? JSON.parse(response.responseText)
-              : {});
+            resolve(response.responseText ? JSON.parse(response.responseText) : {});
           } catch {
             reject(new Error('SharePoint returned an unreadable response.'));
           }
@@ -127,6 +607,7 @@
 
   // ---------------------------------------------------------
   // SHAREPOINT DAILY UPDATE LOGGER
+  // One record per associate + IST date + SIM ID
   // ---------------------------------------------------------
 
   async function logDailyUpdateToSharePoint(pending) {
@@ -137,8 +618,12 @@
     const now = new Date();
     const nowISO = now.toISOString();
     const todayIST = istDateKey(now);
+    const simId = getSimId(pending.url);
 
-    // Identify the signed-in associate.
+    if (!simId) {
+      throw new Error('Could not identify the SIM ID from the SIM link.');
+    }
+
     const userData = await spRequest(
       'GET',
       `${SP_SITE}/_api/web/currentuser?$select=Title,LoginName,Email`
@@ -150,7 +635,6 @@
       throw new Error('Could not identify your signed-in Amazon email in SharePoint.');
     }
 
-    // Match the signed-in associate against the roster.
     const rosterData = await spRequest(
       'GET',
       `${SP_SITE}/_api/web/lists/getbytitle('${SP_ROSTER_LIST}')/items?$select=AssociateLogin,AssociateEmail,ManagerEmail,Active&$top=5000`
@@ -164,56 +648,53 @@
     );
 
     if (!associate) {
-      throw new Error('Your email was not found in the SIMSync Associate Roster. Please contact your roster owner.');
+      throw new Error('Your email was not found in the SIMSync Associate Roster.');
     }
 
     if (!associate.AssociateLogin) {
       throw new Error('Your roster entry is missing AssociateLogin.');
     }
 
-    // Check whether today's record already exists.
     const recordsData = await spRequest(
       'GET',
-      `${SP_SITE}/_api/web/lists/getbytitle('${SP_SUBMISSION_LIST}')/items?$select=Id,Title,AssociateLogin,SubmissionDate&$top=5000`
+      `${SP_SITE}/_api/web/lists/getbytitle('${SP_SUBMISSION_LIST}')/items?$select=Id,Title,AssociateLogin,SubmissionDate,SIMID&$top=5000`
     );
 
     const records = recordsData?.d?.results || [];
 
     const alreadyLogged = records.some(record => {
-      if (
-        clean(record.AssociateLogin).toLowerCase() !==
-        clean(associate.AssociateLogin).toLowerCase()
-      ) {
-        return false;
-      }
+      const sameAssociate =
+        clean(record.AssociateLogin).toLowerCase() ===
+        clean(associate.AssociateLogin).toLowerCase();
 
-      if (!record.SubmissionDate) return false;
+      const sameDate = record.SubmissionDate &&
+        istDateKey(new Date(record.SubmissionDate)) === todayIST;
 
-      return istDateKey(new Date(record.SubmissionDate)) === todayIST;
+      const sameSim =
+        clean(record.SIMID).toLowerCase() === simId.toLowerCase();
+
+      return sameAssociate && sameDate && sameSim;
     });
 
     if (alreadyLogged) {
       return {
         success: true,
         duplicate: true,
-        message: 'A SharePoint record already exists for today.'
+        message: 'This SIM already has a SharePoint record for today.'
       };
     }
 
-    // Get SharePoint request digest.
     const digestData = await spRequest(
       'POST',
       `${SP_SITE}/_api/contextinfo`
     );
 
-    const digest =
-      digestData?.d?.GetContextWebInformation?.FormDigestValue;
+    const digest = digestData?.d?.GetContextWebInformation?.FormDigestValue;
 
     if (!digest) {
       throw new Error('Could not obtain the SharePoint request verification token.');
     }
 
-    // Get the SharePoint list item entity type.
     const listData = await spRequest(
       'GET',
       `${SP_SITE}/_api/web/lists/getbytitle('${SP_SUBMISSION_LIST}')?$select=ListItemEntityTypeFullName`
@@ -225,15 +706,7 @@
       throw new Error('Could not identify the SharePoint list format.');
     }
 
-    // Extract SIM ID from the SIM URL.
-    const simMatch = clean(pending.url).match(
-      /\/issues\/([A-Za-z0-9_-]+)/i
-    );
-
-    const simId = simMatch ? simMatch[1] : 'NA';
-
-    // One logical record per associate per IST date.
-    const recordKey = `${associate.AssociateLogin}|${todayIST}`;
+    const recordKey = `${associate.AssociateLogin}|${todayIST}|${simId}`;
 
     const payload = {
       __metadata: { type: entityType },
@@ -265,7 +738,7 @@
   }
 
   // ---------------------------------------------------------
-  // VERIFY THAT THE COMMENT APPEARS IN SIM ACTIVITY
+  // VERIFY COMMENT IN SIM ACTIVITY
   // ---------------------------------------------------------
 
   function normalizeCommentText(value) {
@@ -275,15 +748,11 @@
   function getSimActivityText() {
     const clone = document.body.cloneNode(true);
 
-    // Remove editable areas so the unsent editor text cannot count
-    // as proof that the comment was posted.
     clone.querySelectorAll(
       'textarea,input,[contenteditable="true"]'
     ).forEach(node => node.remove());
 
-    return normalizeCommentText(
-      clone.innerText || clone.textContent || ''
-    );
+    return normalizeCommentText(clone.innerText || clone.textContent || '');
   }
 
   function waitForCommentInActivity(commentText, timeoutMs = 60000) {
@@ -320,81 +789,103 @@
   }
 
   // ---------------------------------------------------------
-  // FINALIZE A VERIFIED COMMENT
+  // FINALIZE VERIFIED COMMENT
   // ---------------------------------------------------------
 
   async function finalizeVerifiedComment(pending, statusCallback) {
     if (pending.mode === 'daily') {
       try {
-        statusCallback('Comment verified in SIM activity. Logging your daily update to SharePoint...');
+        statusCallback(
+          'Comment verified in SIM activity. Logging your daily update to SharePoint...'
+        );
 
         const result = await logDailyUpdateToSharePoint(pending);
 
-        GM_setValue(DAILY_KEY, {
-          date: dateKey(),
-          completed: true,
-          reminderShown: true
-        });
+        if (pending.queueSimId) {
+          completeQueueItem(pending.queueSimId);
+        } else {
+          GM_setValue(DAILY_KEY, {
+            date: dateKey(),
+            completed: true,
+            reminderShown: true
+          });
+        }
 
         GM_deleteValue(KEY);
 
         if (bubble) updateBubble();
 
+        const queue = getQueue();
+        const remaining = queue?.active
+          ? queue.items.filter(item => item.status !== 'completed').length
+          : 0;
+
         statusCallback(
           result.duplicate
-            ? 'Daily SIM update verified. Today’s SharePoint record already exists, so no duplicate was created.'
-            : 'Success! Your SIM comment is verified and your daily update is logged in SharePoint.'
+            ? `SIM comment verified. A SharePoint record already exists.${remaining ? ` ${remaining} model(s) remain in the queue.` : ''}`
+            : `Success! SIM comment verified and SharePoint record saved.${remaining ? ` ${remaining} model(s) remain in the queue.` : ''}`
         );
 
         return true;
       } catch (error) {
-        // Preserve the confirmed comment so SharePoint logging can be retried
-        // without posting the SIM comment a second time.
         pending.confirmed = true;
         pending.confirmedAt = pending.confirmedAt || new Date().toISOString();
+
         GM_setValue(KEY, pending);
 
         statusCallback(
-          `Your SIM comment is confirmed, but SharePoint logging failed: ${error.message} Click "Post comment now" again to retry the SharePoint log. Do not repost the comment.`
+          `Your SIM comment is confirmed, but SharePoint logging failed: ${error.message} Click the verification button again to retry logging. Do not repost the comment.`
         );
 
         return false;
       }
     }
 
-    // Model Submission comments are not part of daily compliance logging.
-    GM_deleteValue(KEY);
-    statusCallback('Your Model Submission comment is verified in SIM activity.');
-    return true;
+
+if (pending.queueSimId) {
+  completeQueueItem(pending.queueSimId);
+}
+
+GM_deleteValue(KEY);
+
+if (bubble) updateBubble();
+
+const queue = getQueue();
+const remaining = queue?.active
+  ? queue.items.filter(item => item.status !== 'completed').length
+  : 0;
+
+statusCallback(
+  `Model Submission verified successfully.${remaining ? ` ${remaining} model(s) remain in the queue.` : ' All selected models are complete!'}`
+);
+
+return true;
+
   }
 
   // ---------------------------------------------------------
-  // SHARED COMMENT SUBMISSION HANDLER
+  // COMMENT SUBMISSION HANDLER
   // ---------------------------------------------------------
 
   async function handlePendingComment(statusCallback, postButton) {
-    let pending = GM_getValue(KEY, null);
+    const pending = GM_getValue(KEY, null);
 
     if (!pending?.text) {
       statusCallback('No pending SIMSync comment was found.');
       return;
     }
 
-    // If already confirmed, retry only the SharePoint logging.
-    // Never click Comment again in this situation.
     if (pending.confirmed) {
       if (postButton) postButton.disabled = true;
-
       await finalizeVerifiedComment(pending, statusCallback);
-
       if (postButton) postButton.disabled = false;
       return;
     }
 
-    // A previous click may have triggered submission, but verification
-    // may have timed out. Retry verification only; do not repost.
     if (pending.postTriggered) {
-      statusCallback('Checking SIM activity for your previously submitted comment. Please wait...');
+      statusCallback(
+        'Checking SIM activity for your previously submitted comment. Please wait...'
+      );
 
       if (postButton) postButton.disabled = true;
 
@@ -406,10 +897,11 @@
         pending.confirmed = true;
         pending.confirmedAt = new Date().toISOString();
         GM_setValue(KEY, pending);
-
         await finalizeVerifiedComment(pending, statusCallback);
       } else {
-        statusCallback('The comment was not detected in SIM activity yet. Please check the SIM activity manually. Click this button again to retry verification; SIMSync will not submit it a second time.');
+        statusCallback(
+          'The comment was not detected in SIM activity yet. Check the SIM manually, then retry verification. SIMSync will not submit it a second time.'
+        );
       }
 
       if (postButton) postButton.disabled = false;
@@ -423,25 +915,21 @@
       return;
     }
 
-    const text = editor.isContentEditable
-      ? editor.textContent
-      : editor.value;
+    const text = editor.isContentEditable ? editor.textContent : editor.value;
 
     if (!clean(text)) {
       statusCallback('The comment editor is empty.');
       return;
     }
 
+    // Keep the manual confirmation before every new comment submission.
     if (!confirm('Are you sure you want to submit this comment to the SIM issue?')) {
       return;
     }
 
     const scope = editor.closest('form') || document;
-
     const buttons = [
-      ...scope.querySelectorAll(
-        'button,input[type="submit"],input[type="button"]'
-      )
+      ...scope.querySelectorAll('button,input[type="submit"],input[type="button"]')
     ];
 
     const submit = buttons.find(button =>
@@ -449,43 +937,48 @@
     );
 
     if (!submit) {
-      statusCallback('Could not identify the Comment button. Your text remains in the editor; submit it manually.');
+      statusCallback(
+        'Could not identify the Comment button. Your text remains in the editor; submit it manually.'
+      );
       return;
     }
 
-    // Save the exact text and mark the click before triggering submission.
-    // This prevents a second click from creating a duplicate SIM comment.
     pending.submittedText = clean(text);
     pending.postTriggered = true;
     pending.postTriggeredAt = new Date().toISOString();
+
     GM_setValue(KEY, pending);
 
     if (postButton) postButton.disabled = true;
 
-    statusCallback('Comment submission triggered. Waiting for it to appear in SIM activity...');
+    statusCallback(
+      'Comment submission triggered. Waiting for it to appear in SIM activity...'
+    );
 
     submit.click();
 
-    const found = await waitForCommentInActivity(
-      pending.submittedText
-    );
+    const found = await waitForCommentInActivity(pending.submittedText);
 
     if (!found) {
-      statusCallback('The comment has not appeared in SIM activity yet. Please check the SIM manually. Click "Post comment now" again to retry verification; SIMSync will not submit it again.');
+      statusCallback(
+        'The comment has not appeared in SIM activity yet. Check the SIM manually. Retry verification when ready; SIMSync will not submit it again.'
+      );
+
       if (postButton) postButton.disabled = false;
       return;
     }
 
     pending.confirmed = true;
     pending.confirmedAt = new Date().toISOString();
-    GM_setValue(KEY, pending);
 
+    GM_setValue(KEY, pending);
     await finalizeVerifiedComment(pending, statusCallback);
 
     if (postButton) postButton.disabled = false;
   }
-      // ---------------------------------------------------------
-  // READ THE SELECTED TASK FROM ANDURIL
+
+  // ---------------------------------------------------------
+  // READ TASK DETAILS FROM ANDURIL
   // ---------------------------------------------------------
 
   function readTaskFromUrl() {
@@ -493,24 +986,30 @@
       const path = new URL(location.href).pathname;
       const marker = '/v5/';
       const index = path.indexOf(marker);
+
       if (index === -1) return {};
 
       let encoded = path.substring(index + marker.length);
-      if (!encoded || encoded === 'task' || encoded === 'workstream') return {};
+
+      if (!encoded || encoded === 'task' || encoded === 'workstream') {
+        return {};
+      }
 
       encoded = decodeURIComponent(encoded);
+
       if (!encoded.startsWith('{')) return {};
 
       const parsed = JSON.parse(encoded);
       return parsed && typeof parsed === 'object' ? parsed : {};
-    } catch (error) {
-      console.debug('[SIMSync] URL task parsing:', error);
+    } catch {
       return {};
     }
   }
 
   function findByLabel(label) {
-    const normalize = value => clean(value).replace(/:$/, '').toLowerCase();
+    const normalize = value =>
+      clean(value).replace(/:$/, '').toLowerCase();
+
     const wanted = normalize(label);
 
     for (const lab of document.querySelectorAll('label')) {
@@ -522,33 +1021,40 @@
       }
 
       const parent = lab.parentElement;
-      const direct = parent?.querySelector('input:not([type="hidden"]), textarea, a');
+      const direct = parent?.querySelector(
+        'input:not([type="hidden"]),textarea,a'
+      );
+
       if (direct) return direct;
 
       let next = lab.nextElementSibling;
+
       for (let i = 0; next && i < 4; i++, next = next.nextElementSibling) {
         const found = next.matches?.('input,textarea,a')
           ? next
           : next.querySelector?.('input,textarea,a');
+
         if (found) return found;
       }
     }
 
-    for (const input of document.querySelectorAll('input:not([type="hidden"]), textarea')) {
+    for (const input of document.querySelectorAll(
+      'input:not([type="hidden"]),textarea'
+    )) {
       const parentText = normalize(input.parentElement?.parentElement?.textContent);
       if (parentText.startsWith(wanted)) return input;
     }
 
-    for (const node of document.querySelectorAll('div, span, p, dt, th')) {
+    for (const node of document.querySelectorAll('div,span,p,dt,th')) {
       if (normalize(node.textContent) !== wanted) continue;
-      const parent = node.parentElement;
-      if (!parent) continue;
 
-      const candidate = parent.querySelector('input:not([type="hidden"]),textarea,a');
+      const candidate = node.parentElement?.querySelector(
+        'input:not([type="hidden"]),textarea,a'
+      );
+
       if (candidate) return candidate;
 
-      const sibling = node.nextElementSibling;
-      if (sibling) return sibling;
+      if (node.nextElementSibling) return node.nextElementSibling;
     }
 
     return null;
@@ -590,6 +1096,7 @@
       for (const label of labels) {
         const found = findByLabel(label);
         const value = valueFromElement(found);
+
         if (value) {
           result[key] = value;
           break;
@@ -623,7 +1130,11 @@
     const visibleData = readVisibleTask();
     const textData = readTaskFromText();
 
-    const combined = { ...textData, ...visibleData, ...urlData };
+    const combined = {
+      ...textData,
+      ...visibleData,
+      ...urlData
+    };
 
     const modelName =
       clean(urlData.model_name) ||
@@ -635,15 +1146,23 @@
       clean(visibleData.sim_link) ||
       clean(textData.sim_link);
 
-    const sopLink = clean(urlData.artemis_sop_link) || clean(visibleData.artemis_sop_link);
-    const classLink = clean(urlData.artemis_cpc_class_link) || clean(visibleData.artemis_cpc_class_link);
+    const sopLink =
+      clean(urlData.artemis_sop_link) ||
+      clean(visibleData.artemis_sop_link);
+
+    const classLink =
+      clean(urlData.artemis_cpc_class_link) ||
+      clean(visibleData.artemis_cpc_class_link);
+
     const threadMatch = sopLink.match(/[?&]threadId=([^&]+)/i);
 
     combined.model_name = modelName;
     combined.sim_link = simLink;
     combined.artemis_sop_link = sopLink;
     combined.artemis_cpc_class_link = classLink;
-    combined.thread_id = threadMatch ? decodeURIComponent(threadMatch[1]) : '';
+    combined.thread_id = threadMatch
+      ? decodeURIComponent(threadMatch[1])
+      : '';
 
     combined.case_id =
       clean(urlData.case_id) ||
@@ -697,18 +1216,17 @@
     if (!status) return;
 
     const mode = $('#simsync-mode')?.value || 'daily';
-    const d = currentTask;
 
     const requiredFields = [
-      ['Rule Name', d.model_name],
-      ['SIM Link', d.sim_link]
+      ['Rule Name', currentTask.model_name],
+      ['SIM Link', currentTask.sim_link]
     ];
 
     if (mode === 'submission') {
       requiredFields.push(
-        ['Artemis SOP Link', d.artemis_sop_link],
-        ['CPC Class Link', d.artemis_cpc_class_link],
-        ['Thread ID', d.thread_id]
+        ['Artemis SOP Link', currentTask.artemis_sop_link],
+        ['CPC Class Link', currentTask.artemis_cpc_class_link],
+        ['Thread ID', currentTask.thread_id]
       );
     }
 
@@ -721,15 +1239,10 @@
     }
 
     status.style.display = 'block';
-
-    const heading = element('div', {}, 'Missing task details:');
-    heading.style.cssText = 'font-weight:bold;margin-bottom:4px;color:#b91c1c;';
-    status.append(heading);
+    status.append(element('div', {}, 'Missing task details:'));
 
     missing.forEach(([label]) => {
-      const item = element('div', {}, `• ${label}`);
-      item.style.cssText = 'color:#b91c1c;line-height:1.5;';
-      status.append(item);
+      status.append(element('div', {}, `• ${label}`));
     });
   }
 
@@ -803,28 +1316,20 @@
     style.textContent = `
       #${ID}-bubble {
         position:fixed;right:22px;bottom:22px;z-index:2147483647;
-        width:50px;height:50px;border:2px solid rgba(255,255,255,.95);
-        border-radius:50%;background:linear-gradient(145deg,#263b55,#101d30);
-        color:#ff9900;cursor:grab;box-shadow:0 7px 22px #07142655,inset 0 1px 0 #ffffff25;
-        display:flex;align-items:center;justify-content:center;
-        transition:transform .18s ease,box-shadow .18s ease;touch-action:none;
+        width:50px;height:50px;border:2px solid white;border-radius:50%;
+        background:linear-gradient(145deg,#263b55,#101d30);color:#ff9900;
+        cursor:grab;box-shadow:0 7px 22px #07142655;
+        display:flex;align-items:center;justify-content:center;touch-action:none;
       }
-      #${ID}-bubble:hover{transform:translateY(-2px);box-shadow:0 10px 26px #07142666}
-      #${ID}-bubble svg{width:31px;height:31px;display:block;pointer-events:none}
+      #${ID}-bubble svg{width:31px;height:31px;pointer-events:none}
       #simsync-dot {
         position:absolute;top:0;right:0;width:15px;height:15px;border-radius:50%;
-        background:#ef3038;border:2px solid #fff;z-index:10;display:block;
-        box-shadow:0 0 0 3px rgba(239,48,56,.16);animation:simsyncPulse 1.8s infinite;
-      }
-      @keyframes simsyncPulse {
-        0%{box-shadow:0 0 0 0 rgba(239,48,56,.35)}
-        70%{box-shadow:0 0 0 7px rgba(239,48,56,0)}
-        100%{box-shadow:0 0 0 0 rgba(239,48,56,0)}
+        background:#ef3038;border:2px solid white;z-index:10;
       }
       #${ID}-panel {
         position:fixed;left:22px;top:22px;z-index:2147483646;
-        width:390px;max-width:calc(100vw - 20px);max-height:80vh;
-        overflow:auto;padding:16px;background:#fff;color:#172b45;
+        width:410px;max-width:calc(100vw - 20px);max-height:82vh;
+        overflow:auto;padding:16px;background:white;color:#172b45;
         border:1px solid #d6deea;border-radius:18px;
         box-shadow:0 14px 42px #07142638;font:13px Arial,sans-serif;
       }
@@ -835,16 +1340,13 @@
         background:linear-gradient(110deg,#101d30,#263b55);color:white;
         border-radius:17px 17px 0 0;cursor:grab;user-select:none;
       }
-      #${ID}-header h3{margin:0;font-size:16px;line-height:1.2;letter-spacing:.1px;font-weight:700}
-      #${ID}-header .brand-divider{display:inline-block;width:3px;height:18px;background:#ff9900;margin:0 8px;vertical-align:middle;border-radius:2px}
-      #${ID}-header .header-controls{display:flex;align-items:center;gap:5px}
+      #${ID}-header h3{margin:0;font-size:16px}
+      #${ID}-header .brand-divider{display:inline-block;width:3px;height:18px;background:#ff9900;margin:0 8px;vertical-align:middle}
+      #${ID}-header .header-controls{display:flex;gap:5px}
       #${ID}-header button {
-        display:inline-flex;align-items:center;justify-content:center;width:27px;height:27px;
-        margin:0;padding:0;border:1px solid #ffffff35;border-radius:7px;
-        background:#ffffff12;color:white;font-size:17px;line-height:1;cursor:pointer;
+        width:27px;height:27px;margin:0;padding:0;border:1px solid #ffffff35;
+        border-radius:7px;background:#ffffff12;color:white;font-size:17px;cursor:pointer;
       }
-      #${ID}-header button:hover{background:#ffffff2b}
-      #${ID}-header button.close-button{font-size:20px}
       #${ID}-panel label{display:block;margin:9px 0 4px;font-weight:bold}
       #${ID}-panel input,#${ID}-panel textarea,#${ID}-panel select {
         width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:7px;
@@ -858,33 +1360,45 @@
       #${ID}-panel button.secondary{background:#edf1f6;color:#24364d}
       #${ID}-panel button.dark{background:#172b45;color:white}
       #simsync-reminder {
-        display:flex;align-items:flex-start;gap:12px;margin:0 0 14px;padding:13px 14px;
+        display:flex;gap:12px;margin:0 0 14px;padding:13px;
         border:1px solid #ffd09a;border-left:4px solid #ff9900;border-radius:10px;
-        background:#fff8ef;color:#172b45;box-shadow:0 2px 5px rgba(20,40,70,.05);
+        background:#fff8ef;color:#172b45;
       }
-      #simsync-reminder .reminder-icon {
-        width:34px;height:34px;flex:0 0 34px;display:flex;align-items:center;
-        justify-content:center;border-radius:50%;background:#ffead1;font-size:18px;
-      }
-      #simsync-reminder strong{display:block;font-size:14px;line-height:1.35;margin:1px 0 5px;color:#a84b00}
+      #simsync-reminder strong{display:block;margin-bottom:5px;color:#a84b00}
       #simsync-reminder span{display:block;font-size:12px;line-height:1.5;color:#526174}
-      #${ID}-quick-actions{display:grid;grid-template-columns:1fr;gap:9px;margin:0 0 12px}
+      #${ID}-quick-actions{display:grid;gap:9px;margin:0 0 12px}
       #${ID}-panel button.action-button {
-        display:flex;align-items:center;gap:12px;width:100%;margin:0;padding:13px 14px;
-        text-align:left;background:#fff;color:#172b45;border:1.5px solid #cbd5e1;
-        border-radius:11px;font-size:14px;box-shadow:0 1px 2px #10233a0a;
+        display:flex;align-items:center;gap:12px;width:100%;margin:0;padding:13px;
+        text-align:left;background:white;color:#172b45;border:1.5px solid #cbd5e1;
+        border-radius:11px;font-size:14px;
       }
-      #${ID}-panel button.action-button:hover{border-color:#f8991d;background:#fffaf3}
-      #${ID}-panel button.action-button.active{border-color:#f8991d;background:#fff7eb;box-shadow:0 0 0 2px #ff99001c}
-      #${ID}-panel button.action-button .action-icon{font-size:21px;width:28px;text-align:center}
+      #${ID}-panel button.action-button.active{border-color:#f8991d;background:#fff7eb}
+      #${ID}-panel button.action-button .action-icon{font-size:21px;width:28px}
       #${ID}-panel button.action-button .action-copy{flex:1}
-      #${ID}-panel button.action-button small{display:block;margin-top:3px;color:#64748b;font-weight:400;font-size:11px}
-      #${ID}-panel button.action-button .chevron{font-size:22px;color:#243b59}
-      #simsync-task-status{margin:8px 0;padding:8px;border-radius:7px;background:#fff1f2;border:1px solid #fecaca;white-space:normal}
+      #${ID}-panel button.action-button small{display:block;margin-top:3px;color:#64748b;font-weight:normal;font-size:11px}
+      #simsync-task-status{margin:8px 0;padding:8px;border-radius:7px;background:#fff1f2;border:1px solid #fecaca;color:#b91c1c}
       #simsync-task-status:empty{display:none}
       #simsync-status{margin:9px 0;padding:8px;border-radius:7px;background:#f1f5f9;color:#394653;white-space:pre-wrap;line-height:1.45}
       #${ID}-panel .section{margin-top:12px;padding-top:9px;border-top:1px solid #e2e8f0;font-weight:bold;color:#243b59}
       #simsync-preview{min-height:220px;font-family:monospace}
+      #simsync-queue-box{margin:12px 0;padding:12px;border:1px solid #d6deea;border-radius:11px;background:#f8fafc}
+      #simsync-queue-box h4{margin:0 0 5px;font-size:14px;color:#172b45}
+      #simsync-queue-box p{margin:0 0 8px;color:#64748b;font-size:12px;line-height:1.45}
+      #simsync-queue-status{margin:8px 0;padding:8px;background:#edf1f6;border-radius:7px;line-height:1.45}
+      #simsync-queue-list{max-height:190px;overflow:auto}
+      .simsync-queue-choice{display:flex!important;align-items:center;gap:9px;padding:8px;margin:0!important;border-bottom:1px solid #e2e8f0;cursor:pointer;font-weight:normal!important}
+      .simsync-queue-choice input{width:auto!important;margin:0}
+      .simsync-queue-choice span{min-width:0;flex:1}
+      .simsync-queue-choice strong{display:block;overflow-wrap:anywhere}
+      .simsync-queue-choice small{display:block;margin-top:3px;color:#64748b;font-weight:normal}
+      #simsync-queue-summary{margin:10px 0 5px;font-weight:bold;color:#243b59}
+      .simsync-queue-progress-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 0;border-top:1px solid #e2e8f0}
+      .simsync-queue-progress-copy{min-width:0;flex:1}
+      .simsync-queue-progress-copy strong{display:block;overflow-wrap:anywhere}
+      .simsync-queue-progress-copy small{display:block;margin-top:3px;color:#64748b;line-height:1.4}
+      .simsync-queue-badge{white-space:nowrap;padding:4px 7px;border-radius:20px;background:#e2e8f0;font-size:10px;font-weight:bold}
+      .simsync-queue-badge.completed{background:#dcfce7;color:#166534}
+      .simsync-queue-badge.in_progress{background:#ffedd5;color:#9a3412}
       #simsync-toast {
         position:fixed;right:22px;bottom:98px;z-index:2147483647;width:290px;
         padding:12px;border-radius:10px;background:#172b45;color:white;
@@ -898,17 +1412,16 @@
         border-radius:9px 9px 0 0;cursor:grab;user-select:none;
       }
       #simsync-review-header h3{margin:0;font-size:15px}
-      #simsync-review-controls{display:flex;align-items:center;gap:5px}
+      #simsync-review-controls{display:flex;gap:5px}
       #simsync-review-controls button {
         width:27px;height:27px;margin:0;padding:0;border:1px solid #ffffff40;
         border-radius:6px;background:#ffffff15;color:white;font-size:17px;cursor:pointer;
       }
-      #simsync-review-controls button:hover{background:#ffffff35}
       #simsync-review-bubble {
         position:fixed;right:22px;bottom:22px;z-index:2147483647;
         width:48px;height:48px;border:2px solid white;border-radius:50%;
         background:linear-gradient(145deg,#263b55,#101d30);color:#ff9900;
-        font-size:21px;font-weight:bold;cursor:pointer;box-shadow:0 7px 22px #07142655;
+        font-size:21px;font-weight:bold;cursor:pointer;
         display:flex;align-items:center;justify-content:center;
       }
     `;
@@ -917,7 +1430,7 @@
   }
 
   // ---------------------------------------------------------
-  // BUBBLE-ANCHORED PANEL POSITIONING
+  // PANEL POSITIONING AND DRAGGING
   // ---------------------------------------------------------
 
   function positionPanelAboveBubble() {
@@ -925,26 +1438,29 @@
     if (panel.style.display === 'none') return;
 
     const rect = bubble.getBoundingClientRect();
-    const panelWidth = panel.offsetWidth;
-    const panelHeight = panel.offsetHeight;
+    const width = panel.offsetWidth;
+    const height = panel.offsetHeight;
     const padding = 10;
-    const gap = 12;
 
-    let left = rect.left + rect.width / 2 - panelWidth / 2;
-    left = Math.max(padding, Math.min(window.innerWidth - panelWidth - padding, left));
+    let left = rect.left + rect.width / 2 - width / 2;
+    left = Math.max(padding, Math.min(window.innerWidth - width - padding, left));
 
-    let top = rect.top - panelHeight - gap;
+    let top = rect.top - height - 12;
     top = Math.max(padding, top);
 
-    panel.style.left = left + 'px';
-    panel.style.top = top + 'px';
+    // If there is insufficient room above, position the panel below the bubble.
+    if (rect.top - height - 12 < padding) {
+      top = Math.min(
+        window.innerHeight - height - padding,
+        rect.bottom + 12
+      );
+    }
+
+    panel.style.left = `${left}px`;
+    panel.style.top = `${top}px`;
     panel.style.right = 'auto';
     panel.style.bottom = 'auto';
   }
-
-  // ---------------------------------------------------------
-  // DRAGGING
-  // ---------------------------------------------------------
 
   function makeDraggable(el, handle = el, onMove = null) {
     let active = false;
@@ -956,7 +1472,6 @@
 
     handle.addEventListener('pointerdown', event => {
       if (event.button !== 0) return;
-
       if (event.target.closest('button') && event.target !== handle) return;
 
       active = true;
@@ -968,8 +1483,8 @@
       left = rect.left;
       top = rect.top;
 
-      el.style.left = left + 'px';
-      el.style.top = top + 'px';
+      el.style.left = `${left}px`;
+      el.style.top = `${top}px`;
       el.style.right = 'auto';
       el.style.bottom = 'auto';
 
@@ -984,11 +1499,8 @@
 
       if (Math.abs(dx) > 4 || Math.abs(dy) > 4) moved = true;
 
-      const newLeft = Math.max(0, Math.min(window.innerWidth - el.offsetWidth, left + dx));
-      const newTop = Math.max(0, Math.min(window.innerHeight - el.offsetHeight, top + dy));
-
-      el.style.left = newLeft + 'px';
-      el.style.top = newTop + 'px';
+      el.style.left = `${Math.max(0, Math.min(window.innerWidth - el.offsetWidth, left + dx))}px`;
+      el.style.top = `${Math.max(0, Math.min(window.innerHeight - el.offsetHeight, top + dy))}px`;
 
       if (typeof onMove === 'function') onMove();
     });
@@ -1021,6 +1533,7 @@
 
     wrap.append(lab, input);
     container.append(wrap);
+
     return input;
   }
 
@@ -1036,6 +1549,7 @@
 
     button.addEventListener('click', callback);
     container.append(button);
+
     return button;
   }
 
@@ -1100,14 +1614,20 @@
     const d = getTaskDetails();
 
     section(container, 'Submission Details');
+
     addField(container, 'Rule Name / Model Name', d.model_name, 'text', 'simsync-rule');
     addField(container, 'SIM Link', d.sim_link, 'text', 'simsync-sim');
 
     const date = addField(container, 'Date', dateKey(), 'date');
     const status = addField(container, 'Status', d.model_status || 'Completed');
-    const accuracy = addField(container, 'Accuracy', d.artemis_accuracy ? `${d.artemis_accuracy}%` : '');
+    const accuracy = addField(
+      container,
+      'Accuracy',
+      d.artemis_accuracy ? `${d.artemis_accuracy}%` : ''
+    );
 
     section(container, 'SOP Data');
+
     const intent = addField(container, 'Intent Used', d.model_type || '');
     const purpose = addField(container, 'Purpose', d.inflow_type || '');
 
@@ -1121,10 +1641,12 @@
     const examplePassing = addField(container, "% of example Asin's passing in class", '');
 
     section(container, 'Coverage Details');
+
     const coverage = addField(container, 'Coverage', d.artemis_coverage || '', 'text', 'simsync-coverage');
     const scrubId = addField(container, 'Scrub ID', '');
 
     section(container, 'Audit Data');
+
     const totalAsins = addField(container, 'Total number of ASINs', d.cp_central_sample_size || '', 'number', 'simsync-total-asins');
     const truePositive = addField(container, 'True Positive', '', 'number', 'simsync-true-positive');
     const utc = addField(container, 'UTC', '');
@@ -1132,25 +1654,29 @@
     const falsePositive = addField(container, 'False Positive', '', 'number', 'simsync-false-positive');
 
     section(container, 'Coverage Analysis Data');
+
     const previousCoverage = addField(container, 'Previous Rule Coverage', d.keyword_class_coverage || '', 'text', 'simsync-previous-coverage');
     const previousAccuracy = addField(container, 'Previous Rule Accuracy', d.keyword_class_accuracy || '', 'text', 'simsync-previous-accuracy');
     const artemisCoverage = addField(container, 'Artemis Rule Coverage', d.artemis_coverage || '', 'text', 'simsync-artemis-coverage');
-    const artemisAccuracy = addField(container, 'Artemis Rule Accuracy', d.artemis_accuracy ? `${d.artemis_accuracy}%` : '');
+    const artemisAccuracy = addField(
+      container,
+      'Artemis Rule Accuracy',
+      d.artemis_accuracy ? `${d.artemis_accuracy}%` : ''
+    );
 
     const recalculateAudit = changed => {
       const total = Number(totalAsins.value);
+
       if (!Number.isFinite(total) || total < 0 || totalAsins.value.trim() === '') return;
 
       if (changed === 'tp' && truePositive.value.trim() !== '') {
         const tp = Number(truePositive.value);
-        falsePositive.value = Number.isFinite(tp) && tp >= 0 && tp <= total
-          ? String(total - tp)
-          : '';
+        falsePositive.value =
+          Number.isFinite(tp) && tp >= 0 && tp <= total ? String(total - tp) : '';
       } else if (changed === 'fp' && falsePositive.value.trim() !== '') {
         const fp = Number(falsePositive.value);
-        truePositive.value = Number.isFinite(fp) && fp >= 0 && fp <= total
-          ? String(total - fp)
-          : '';
+        truePositive.value =
+          Number.isFinite(fp) && fp >= 0 && fp <= total ? String(total - fp) : '';
       }
     };
 
@@ -1200,13 +1726,17 @@
   function renderMode() {
     const mode = $('#simsync-mode')?.value;
     const area = $('#simsync-form');
+
     if (!area) return;
 
     if (mode === 'submission') renderSubmission(area);
     else renderDaily(area);
 
     refreshTask();
-    $('#simsync-preview').value = '';
+
+    const preview = $('#simsync-preview');
+    if (preview) preview.value = '';
+
     positionPanelAboveBubble();
   }
 
@@ -1215,18 +1745,24 @@
     if (!area?._getData) return '';
 
     const data = area._getData();
+
     return area.dataset.mode === 'submission'
       ? submissionComment(data)
       : dailyComment(data);
   }
 
   function previewComment() {
-    $('#simsync-preview').value = getComment();
+    const preview = $('#simsync-preview');
+    if (!preview) return;
+
+    preview.value = getComment();
     setStatus('Preview generated. Review the comment before opening the SIM.');
   }
 
   async function copyComment() {
     const preview = $('#simsync-preview');
+    if (!preview) return;
+
     if (!preview.value) previewComment();
 
     try {
@@ -1247,16 +1783,21 @@
   function openSim() {
     const area = $('#simsync-form');
     const data = area?._getData?.();
+
     if (!data) return;
 
     const url = data.sim;
 
     if (!/^https:\/\/issues\.amazon\.com\/issues\/[A-Za-z0-9_-]+(?:[/?#].*)?$/.test(url || '')) {
-      alert('SIM Link was not detected. Refresh the task details or check the SIM Link field.');
+      alert('SIM Link was not detected. Refresh task details or check the SIM Link field.');
       return;
     }
 
     const text = getComment();
+
+    const queueItem = area.dataset.mode === 'daily'
+      ? queueItemForCurrentTask()
+      : null;
 
     GM_setValue(KEY, {
       text,
@@ -1265,16 +1806,19 @@
       date: dateKey(),
       createdAt: Date.now(),
       postTriggered: false,
-      confirmed: false
+      confirmed: false,
+      queueSimId: queueItem?.simId || getSimId(url),
+      queueModelName: queueItem?.modelName || currentTask.model_name || ''
     });
 
     const tab = window.open(url, '_blank');
 
     setStatus(tab
-      ? 'SIM opened. Switch to the SIM tab and fill the comment editor.'
+      ? 'SIM opened. Switch to the SIM tab and review the comment.'
       : 'Popup blocked. Allow popups for Anduril and try again.');
   }
-      // ---------------------------------------------------------
+
+  // ---------------------------------------------------------
   // SIM COMMENT EDITOR
   // ---------------------------------------------------------
 
@@ -1293,11 +1837,13 @@
 
     if (editor.isContentEditable) {
       editor.textContent = value;
+
       editor.dispatchEvent(new InputEvent('input', {
         bubbles: true,
         inputType: 'insertText',
         data: value
       }));
+
       return;
     }
 
@@ -1306,11 +1852,8 @@
       'value'
     )?.set;
 
-    if (setter && editor instanceof HTMLTextAreaElement) {
-      setter.call(editor, value);
-    } else {
-      editor.value = value;
-    }
+    if (setter && editor instanceof HTMLTextAreaElement) setter.call(editor, value);
+    else editor.value = value;
 
     editor.dispatchEvent(new Event('input', { bubbles: true }));
     editor.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1331,18 +1874,13 @@
       return;
     }
 
-    // Do not overwrite the editor if this comment was already submitted.
     if (pending.postTriggered || pending.confirmed) {
-      setStatus('This comment has already been submitted or is awaiting verification. Use Post comment now to check its status.');
+      setStatus('This comment has already been submitted or is awaiting verification. Use the verification button.');
       return;
     }
 
     setEditorValue(editor, pending.text);
-
-    editor.scrollIntoView({
-      behavior: 'smooth',
-      block: 'center'
-    });
+    editor.scrollIntoView({ behavior: 'smooth', block: 'center' });
 
     setStatus('Comment filled. Review it in the SIM editor before posting.');
 
@@ -1350,8 +1888,6 @@
     if (postButton) postButton.disabled = false;
   }
 
-  // Retained for compatibility with the existing SIMSync interface.
-  // Both posting routes now use the same safe verification handler.
   function postComment() {
     handlePendingComment(setStatus, $('#simsync-post'));
   }
@@ -1364,6 +1900,7 @@
     const pending = GM_getValue(KEY, null);
 
     if (!pending?.text) return;
+
     if (location.href.split(/[?#]/)[0] !== pending.url.split(/[?#]/)[0]) return;
     if ($('#simsync-review') || reviewClosed) return;
 
@@ -1381,10 +1918,7 @@
 
     const header = element('div', { id: 'simsync-review-header' });
     const heading = element('h3', {}, 'Review SIM Comment');
-
-    const controls = element('div', {
-      id: 'simsync-review-controls'
-    });
+    const controls = element('div', { id: 'simsync-review-controls' });
 
     const minimize = element('button', {
       type: 'button',
@@ -1395,7 +1929,6 @@
     minimize.onclick = event => {
       event.stopPropagation();
       box.style.display = 'none';
-
       if (reviewBubble) reviewBubble.style.display = 'flex';
     };
 
@@ -1409,7 +1942,6 @@
       event.stopPropagation();
       reviewClosed = true;
       box.remove();
-
       if (reviewBubble) {
         reviewBubble.remove();
         reviewBubble = null;
@@ -1422,18 +1954,13 @@
     const preview = element('textarea');
     preview.readOnly = true;
     preview.value = pending.text;
+    preview.style.cssText = 'width:100%;height:180px;margin:8px 0;padding:8px;box-sizing:border-box;';
 
-    preview.style.cssText =
-      'width:100%;height:180px;margin:8px 0;padding:8px;box-sizing:border-box;';
-
-    const status = element(
-      'div',
-      {},
-      pending.confirmed
-        ? 'Comment already verified. You can retry SharePoint logging.'
-        : pending.postTriggered
-          ? 'Previous submission was triggered. Click the button to check SIM activity.'
-          : 'Fill the editor, review the text, then submit.'
+    const status = element('div', {}, pending.confirmed
+      ? 'Comment already verified. You can retry SharePoint logging.'
+      : pending.postTriggered
+        ? 'Previous submission was triggered. Click the button to check SIM activity.'
+        : 'Fill the editor, review the text, then submit.'
     );
 
     status.style.cssText = 'margin:7px 0;white-space:pre-wrap;line-height:1.45;';
@@ -1446,29 +1973,21 @@
       const latest = GM_getValue(KEY, null);
 
       if (latest?.postTriggered || latest?.confirmed) {
-        status.textContent =
-          'This comment has already been submitted or is awaiting verification. Use Post comment now to check its status.';
+        status.textContent = 'This comment has already been submitted or is awaiting verification.';
         return;
       }
 
       const editor = findEditor();
 
       if (!editor) {
-        status.textContent =
-          'Comment editor not found. Open the comment box or click Edit, then retry.';
+        status.textContent = 'Comment editor not found. Open the comment box or click Edit, then retry.';
         return;
       }
 
       setEditorValue(editor, pending.text);
       post.disabled = false;
-
-      status.textContent =
-        'Text filled. Review the editor, then click Post comment now.';
-
-      editor.scrollIntoView({
-        behavior: 'smooth',
-        block: 'center'
-      });
+      status.textContent = 'Text filled. Review the editor, then click Post comment now.';
+      editor.scrollIntoView({ behavior: 'smooth', block: 'center' });
     };
 
     post.textContent = pending.confirmed
@@ -1477,25 +1996,17 @@
         ? 'Verify comment / Retry logging'
         : 'Post comment now';
 
-    post.disabled = false;
-
     post.onclick = async () => {
       post.disabled = true;
 
-      await handlePendingComment(
-        message => {
-          status.textContent = message;
+      await handlePendingComment(message => {
+        status.textContent = message;
 
-          const latest = GM_getValue(KEY, null);
+        const latest = GM_getValue(KEY, null);
 
-          if (latest?.confirmed) {
-            post.textContent = 'Retry SharePoint logging';
-          } else if (latest?.postTriggered) {
-            post.textContent = 'Verify comment / Retry logging';
-          }
-        },
-        post
-      );
+        if (latest?.confirmed) post.textContent = 'Retry SharePoint logging';
+        else if (latest?.postTriggered) post.textContent = 'Verify comment / Retry logging';
+      }, post);
 
       const latest = GM_getValue(KEY, null);
 
@@ -1512,7 +2023,7 @@
 
       if (latest?.postTriggered || latest?.confirmed) {
         const proceed = confirm(
-          'A comment submission has already been triggered. Closing this widget will discard the pending verification and any unfinished SharePoint logging. Are you sure?'
+          'A comment submission has already been triggered. Closing this widget will discard pending verification and unfinished SharePoint logging. Are you sure?'
         );
 
         if (!proceed) return;
@@ -1528,15 +2039,7 @@
       }
     };
 
-    box.append(
-      header,
-      preview,
-      status,
-      fill,
-      post,
-      cancel
-    );
-
+    box.append(header, preview, status, fill, post, cancel);
     document.body.append(box);
 
     if (!reviewBubble || !reviewBubble.isConnected) {
@@ -1551,7 +2054,6 @@
 
       reviewBubble.onclick = () => {
         if (!box.isConnected) return;
-
         box.style.display = 'block';
         reviewBubble.style.display = 'none';
       };
@@ -1605,9 +2107,7 @@
     const dot = $('#simsync-dot');
     const reminder = $('#simsync-reminder');
 
-    if (dot) {
-      dot.style.display = state.completed ? 'none' : 'block';
-    }
+    if (dot) dot.style.display = state.completed ? 'none' : 'block';
 
     if (reminder) {
       reminder.style.display = 'flex';
@@ -1636,13 +2136,9 @@
 
   function showReminder() {
     const state = dailyState();
-
     if (state.completed || state.reminderShown) return;
 
-    GM_setValue(DAILY_KEY, {
-      ...state,
-      reminderShown: true
-    });
+    GM_setValue(DAILY_KEY, { ...state, reminderShown: true });
 
     const existing = $('#simsync-toast');
     if (existing) existing.remove();
@@ -1656,23 +2152,18 @@
 
     const open = element('button', {}, 'Open SIMSync');
 
-    open.style.cssText =
-      'margin-top:9px;padding:7px 10px;background:#ff9900;color:#172b45;border:0;border-radius:6px;font-weight:bold;cursor:pointer;';
+    open.style.cssText = 'margin-top:9px;padding:7px 10px;background:#ff9900;color:#172b45;border:0;border-radius:6px;font-weight:bold;cursor:pointer;';
 
     open.onclick = () => {
       if (panel && bubble && panel.isConnected && bubble.isConnected) {
         panel.style.display = 'block';
         positionPanelAboveBubble();
       }
-
       toast.remove();
     };
 
     const dismiss = element('button', {}, 'Dismiss');
-
-    dismiss.style.cssText =
-      'margin:9px 0 0 7px;padding:7px 10px;background:#ffffff;color:#172b45;border:1px solid #cbd5e1;border-radius:6px;cursor:pointer;';
-
+    dismiss.style.cssText = 'margin:9px 0 0 7px;padding:7px 10px;background:white;color:#172b45;border:1px solid #cbd5e1;border-radius:6px;cursor:pointer;';
     dismiss.onclick = () => toast.remove();
 
     toast.append(open, dismiss);
@@ -1695,6 +2186,51 @@
       (now.getHours() === hours && now.getMinutes() >= minutes);
 
     if (reached) showReminder();
+  }
+
+  // ---------------------------------------------------------
+  // INTEGRATED QUEUE SECTION
+  // ---------------------------------------------------------
+
+  function createQueueSection() {
+    const box = element('section', { id: 'simsync-queue-box' });
+
+    box.append(
+      element('h4', {}, 'Daily Model Queue'),
+      element(
+        'p',
+        {},
+        'Load SAVED models, select the models you worked on today, and process them one at a time.'
+      )
+    );
+
+    const status = element(
+      'div',
+      { id: 'simsync-queue-status' },
+      'Open the Anduril task page and load your SAVED models.'
+    );
+
+    const list = element('div', { id: 'simsync-queue-list' });
+
+    const buttons = element('div');
+    buttons.style.cssText = 'display:flex;flex-wrap:wrap;gap:5px;margin-top:8px;';
+
+    const load = element('button', { type: 'button' }, 'Load SAVED models');
+    const start = element('button', { type: 'button' }, 'Start selected');
+    const stop = element('button', { type: 'button', className: 'dark' }, 'Stop queue');
+
+    load.onclick = loadSavedModels;
+    start.onclick = startQueue;
+    stop.onclick = stopQueue;
+
+    buttons.append(load, start, stop);
+
+    const summary = element('div', { id: 'simsync-queue-summary' });
+    const progress = element('div', { id: 'simsync-queue-progress' });
+
+    box.append(status, list, buttons, summary, progress);
+
+    return box;
   }
 
   // ---------------------------------------------------------
@@ -1749,7 +2285,6 @@
 
     const close = element('button', {
       type: 'button',
-      className: 'close-button',
       'aria-label': 'Close SIMSync',
       title: 'Close SIMSync'
     }, '×');
@@ -1758,10 +2293,8 @@
 
     close.onclick = event => {
       event.stopPropagation();
-
       panel.remove();
       bubble.remove();
-
       panel = null;
       bubble = null;
     };
@@ -1773,7 +2306,7 @@
     const reminder = element('div', { id: 'simsync-reminder' });
 
     reminder.append(
-      element('div', { className: 'reminder-icon' }, '🔔'),
+      element('div', {}, '🔔'),
       element('div')
     );
 
@@ -1785,6 +2318,9 @@
     );
 
     panel.append(reminder);
+
+    // Queue is part of the existing SIMSync panel.
+    panel.append(createQueueSection());
 
     const actions = element('div', { id: 'simsync-quick-actions' });
     panel.append(actions);
@@ -1807,7 +2343,7 @@
     dailyAction.innerHTML = `
       <span class="action-icon">▦</span>
       <span class="action-copy">Daily SIM Update<small>Record your daily progress and blockers</small></span>
-      <span class="chevron">›</span>
+      <span>›</span>
     `;
 
     dailyAction.onclick = () => {
@@ -1824,7 +2360,7 @@
     submissionAction.innerHTML = `
       <span class="action-icon">⬡</span>
       <span class="action-copy">Model Submission<small>Prepare a model submission comment</small></span>
-      <span class="chevron">›</span>
+      <span>›</span>
     `;
 
     submissionAction.onclick = () => {
@@ -1873,13 +2409,19 @@
     panel.append(preview);
 
     panel.append(
-      element('div', { id: 'simsync-status' },
-        'Choose an action, review the fields, and generate a preview.')
+      element(
+        'div',
+        { id: 'simsync-status' },
+        'Choose an action, review the fields, and generate a preview.'
+      )
     );
 
     panel.append(
-      element('div', {},
-        'The comment is prepared for your review. Posting requires your confirmation.')
+      element(
+        'div',
+        {},
+        'The comment is prepared for your review. Posting requires your confirmation.'
+      )
     );
 
     document.body.append(bubble, panel);
@@ -1890,11 +2432,10 @@
         return;
       }
 
-      const opening = panel.style.display === 'none';
-
-      if (opening) {
+      if (panel.style.display === 'none') {
         panel.style.display = 'block';
         refreshTask();
+        renderQueue();
         positionPanelAboveBubble();
       } else {
         panel.style.display = 'none';
@@ -1911,13 +2452,14 @@
 
     renderMode();
     refreshTask();
+    renderQueue();
     updateBubble();
 
     window.addEventListener('resize', positionPanelAboveBubble);
   }
 
   // ---------------------------------------------------------
-  // INITIALIZATION AND RETRIES
+  // INITIALIZATION
   // ---------------------------------------------------------
 
   function initialize() {
@@ -1961,6 +2503,28 @@
         childList: true,
         subtree: true
       });
+
+      // Keep queue state and progress visible in the integrated panel.
+      setInterval(() => {
+        renderQueue();
+
+        if (isQueueHome()) {
+          const queue = getQueue();
+
+          if (queue?.active && !queueAdvancing) {
+            const next = getNextQueueItem(queue);
+
+            if (
+              next &&
+              !(queue.currentSimId === next.simId && next.status === 'in_progress')
+            ) {
+              resumeQueueFromHome();
+            }
+          }
+        } else {
+          advanceQueueFromTaskPage();
+        }
+      }, 2000);
     }
 
     if (isIssues) {
