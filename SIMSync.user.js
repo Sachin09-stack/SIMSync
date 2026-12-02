@@ -239,7 +239,7 @@ function readSavedModels() {
 
     // Extract the SIM ID even when the cell contains extra text
     // such as "D591389108 Transferred".
-    const simIdMatch = simIdCell.match(/^([A-Z]\d+)/i);
+    const simIdMatch = simIdCell.match(/^([DP]\d+)/i);
     const simId = simIdMatch ? simIdMatch[0] : '';
 
     if (!simId) return;
@@ -292,7 +292,7 @@ function openQueueItem(item) {
       candidate.querySelectorAll('td')[0]?.innerText
     );
 
-    const match = firstCell.match(/^([A-Z]\d+)/i);
+    const match = firstCell.match(/^([DP]\d+)/i);
     return match && match[1].toUpperCase() === item.simId.toUpperCase();
   });
 
