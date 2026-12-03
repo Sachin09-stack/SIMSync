@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         SIMSync - Daily Update & Submission
 // @namespace    amazon-internal-tools
-// @version      1.2.0
+// @version      1.3.0
 // @description  SIMSync with integrated multi-model queue, automatic Anduril mapping, verified SIM comments and SharePoint compliance logging.
 // @match        https://anduril.cors.amazon.dev/v5*
 // @match        https://issues.amazon.com/issues/*
