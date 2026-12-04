@@ -1751,7 +1751,8 @@ ${error.message}`);
       { value: '', label: 'Select activity' },
       { value: 'SOP Creation', label: 'SOP Creation' },
       { value: 'Labeling', label: 'Labeling' },
-      { value: 'Labeling and Noisy labels', label: 'Labeling and Noisy labels' }
+      { value: 'Labeling and Noisy labels', label: 'Labeling and Noisy labels' },
+      { value: 'AMS Audit', label: 'AMS Audit' }
     ].forEach(option => {
       steps.append(element('option', { value: option.value }, option.label));
     });
