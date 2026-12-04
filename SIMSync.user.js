@@ -1508,18 +1508,40 @@ ${error.message}`);
       }
       #${ID}-panel *{box-sizing:border-box}
       #${ID}-header {
-        display:flex;justify-content:space-between;align-items:center;
-        min-height:46px;margin:-16px -16px 12px;padding:8px 12px;
-        background:linear-gradient(110deg,#101d30,#263b55);color:white;
-        border-radius:17px 17px 0 0;cursor:grab;user-select:none;
-      }
-      #${ID}-header h3{margin:0;font-size:16px}
+  display:flex;justify-content:space-between;align-items:center;
+  min-height:46px;margin:-16px -16px 12px;padding:8px 12px;
+  background:#FF9900;color:#232F3E;
+  border-radius:17px 17px 0 0;cursor:grab;user-select:none;
+}
+      #${ID}-header h3{
+  margin:0;
+  font-size:19px;
+  font-weight:700;
+  color:#232F3E;
+}
       #${ID}-header .brand-divider{display:inline-block;width:3px;height:18px;background:#ff9900;margin:0 8px;vertical-align:middle}
-      #${ID}-header .header-controls{display:flex;gap:5px}
-      #${ID}-header button {
-        width:27px;height:27px;margin:0;padding:0;border:1px solid #ffffff35;
-        border-radius:7px;background:#ffffff12;color:white;font-size:17px;cursor:pointer;
-      }
+     #${ID}-header .header-controls {
+  display:flex;
+  align-items:center;
+  gap:5px;
+}
+#${ID}-header button {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  width:27px;
+  height:27px;
+  margin:0;
+  padding:0;
+  border:1px solid #ffffff40;
+  border-radius:6px;
+  background:#ffffff15;
+  color:#000000;
+  font-size:17px;
+  font-weight:normal;
+  line-height:1;
+  cursor:pointer;
+}
       #${ID}-panel label{display:block;margin:9px 0 4px;font-weight:bold}
       #${ID}-panel input,#${ID}-panel textarea,#${ID}-panel select {
         width:100%;padding:9px;border:1px solid #cbd5e1;border-radius:7px;
@@ -1581,14 +1603,14 @@ ${error.message}`);
       #simsync-review-header {
         display:flex;align-items:center;justify-content:space-between;gap:10px;
         margin:-13px -13px 10px;padding:11px 13px;
-        background:linear-gradient(110deg,#101d30,#263b55);color:white;
+        background:#FF9900;color:#232F3E;
         border-radius:9px 9px 0 0;cursor:grab;user-select:none;
       }
       #simsync-review-header h3{margin:0;font-size:15px}
       #simsync-review-controls{display:flex;gap:5px}
       #simsync-review-controls button {
         width:27px;height:27px;margin:0;padding:0;border:1px solid #ffffff40;
-        border-radius:6px;background:#ffffff15;color:white;font-size:17px;cursor:pointer;
+        border-radius:6px;background:#ffffff15;color:#000000;font-size:17px;cursor:pointer;
       }
       #simsync-review-bubble {
         position:fixed;right:22px;bottom:22px;z-index:2147483647;
@@ -1597,6 +1619,23 @@ ${error.message}`);
         font-size:21px;font-weight:bold;cursor:pointer;
         display:flex;align-items:center;justify-content:center;
       }
+#${ID}-panel #${ID}-header .header-controls button {
+  display:inline-flex !important;
+  align-items:center !important;
+  justify-content:center !important;
+  width:27px !important;
+  height:27px !important;
+  margin:0 !important;
+  padding:0 !important;
+  border:1px solid #ffffff40 !important;
+  border-radius:6px !important;
+  background:#ffffff15 !important;
+  color:#000000 !important;
+  font-size:17px !important;
+  font-weight:normal !important;
+  line-height:1 !important;
+  cursor:pointer !important;
+}
     `;
 
     document.head.append(style);
@@ -2438,7 +2477,7 @@ ${error.message}`);
     const header = element('div', { id: ID + '-header' });
     const brand = element('h3');
 
-    brand.innerHTML = 'Amazon <span class="brand-divider"></span> SIMSync';
+    brand.textContent = 'SIMSync';
 
     const controls = element('div', { className: 'header-controls' });
 
