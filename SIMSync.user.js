@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         SIMSync - Daily Update & Submission
 // @namespace    amazon-internal-tools
-// @version      1.3.0
+// @version      1.4.1
 // @description  SIMSync with integrated multi-model queue, automatic Anduril mapping, verified SIM comments and SharePoint compliance logging.
 // @match        https://anduril.cors.amazon.dev/v5*
 // @match        https://issues.amazon.com/issues/*
@@ -391,7 +391,7 @@ function openQueueItem(item) {
     queueLoading = false;
   }
 
-  function startQueue() {
+  async function startQueue() {
     if (!isQueueHome()) {
       queueStatus('Open the Anduril task page before starting the queue.');
       return;
@@ -425,6 +425,24 @@ function openQueueItem(item) {
       if (!confirm('A queue is already active. Replace it with this new selection?')) {
         return;
       }
+    }
+
+    // Register every selected SIM as Pending before opening the first model.
+    queueStatus(`Registering ${items.length} selected model(s) in SharePoint...`);
+
+    try {
+      const registration = await registerQueueItemsToSharePoint(items);
+      queueStatus(
+        `${items.length} selected model(s) registered. ${registration.created} new Pending record(s) created. Starting queue...`
+      );
+    } catch (error) {
+      queueStatus(
+        `Queue not started because SharePoint registration failed: ${error.message}. Please retry Start selected. No SIM comments were posted.`
+      );
+      alert(`SIMSync could not register the selected models in SharePoint. The queue has not started.
+
+${error.message}`);
+      return;
     }
 
     const queue = {
@@ -606,24 +624,11 @@ function openQueueItem(item) {
   }
 
   // ---------------------------------------------------------
-  // SHAREPOINT DAILY UPDATE LOGGER
+  // SHAREPOINT QUEUE REGISTRATION AND COMPLETION
   // One record per associate + IST date + SIM ID
   // ---------------------------------------------------------
 
-  async function logDailyUpdateToSharePoint(pending) {
-    if (!pending || pending.mode !== 'daily') {
-      return { success: true, skipped: true };
-    }
-
-    const now = new Date();
-    const nowISO = now.toISOString();
-    const todayIST = istDateKey(now);
-    const simId = getSimId(pending.url);
-
-    if (!simId) {
-      throw new Error('Could not identify the SIM ID from the SIM link.');
-    }
-
+  async function getSharePointAssociate() {
     const userData = await spRequest(
       'GET',
       `${SP_SITE}/_api/web/currentuser?$select=Title,LoginName,Email`
@@ -655,35 +660,10 @@ function openQueueItem(item) {
       throw new Error('Your roster entry is missing AssociateLogin.');
     }
 
-    const recordsData = await spRequest(
-      'GET',
-      `${SP_SITE}/_api/web/lists/getbytitle('${SP_SUBMISSION_LIST}')/items?$select=Id,Title,AssociateLogin,SubmissionDate,SIMID&$top=5000`
-    );
+    return associate;
+  }
 
-    const records = recordsData?.d?.results || [];
-
-    const alreadyLogged = records.some(record => {
-      const sameAssociate =
-        clean(record.AssociateLogin).toLowerCase() ===
-        clean(associate.AssociateLogin).toLowerCase();
-
-      const sameDate = record.SubmissionDate &&
-        istDateKey(new Date(record.SubmissionDate)) === todayIST;
-
-      const sameSim =
-        clean(record.SIMID).toLowerCase() === simId.toLowerCase();
-
-      return sameAssociate && sameDate && sameSim;
-    });
-
-    if (alreadyLogged) {
-      return {
-        success: true,
-        duplicate: true,
-        message: 'This SIM already has a SharePoint record for today.'
-      };
-    }
-
+  async function getSharePointWriteInfo() {
     const digestData = await spRequest(
       'POST',
       `${SP_SITE}/_api/contextinfo`
@@ -706,6 +686,210 @@ function openQueueItem(item) {
       throw new Error('Could not identify the SharePoint list format.');
     }
 
+    return { digest, entityType };
+  }
+
+  function isSameSharePointDay(record, todayIST) {
+    return !!record.SubmissionDate &&
+      istDateKey(new Date(record.SubmissionDate)) === todayIST;
+  }
+
+  function findSharePointSimRecord(records, associateLogin, todayIST, simId) {
+    return records.find(record =>
+      clean(record.AssociateLogin).toLowerCase() === clean(associateLogin).toLowerCase() &&
+      isSameSharePointDay(record, todayIST) &&
+      clean(record.SIMID).toUpperCase() === clean(simId).toUpperCase()
+    );
+  }
+
+  async function registerQueueItemsToSharePoint(items) {
+    if (!Array.isArray(items) || !items.length) {
+      throw new Error('No selected queue models were provided.');
+    }
+
+    const now = new Date();
+    const nowISO = now.toISOString();
+    const todayIST = istDateKey(now);
+    const associate = await getSharePointAssociate();
+
+    const recordsData = await spRequest(
+      'GET',
+      `${SP_SITE}/_api/web/lists/getbytitle('${SP_SUBMISSION_LIST}')/items?$select=Id,Title,AssociateLogin,SubmissionDate,SIMID,SubmissionStatus&$top=5000`
+    );
+
+    const records = recordsData?.d?.results || [];
+    const { digest, entityType } = await getSharePointWriteInfo();
+    let createdCount = 0;
+
+    for (const item of items) {
+      const simId = clean(item.simId);
+
+      if (!simId) {
+        throw new Error('A selected model is missing its SIM ID.');
+      }
+
+      const existing = findSharePointSimRecord(
+        records,
+        associate.AssociateLogin,
+        todayIST,
+        simId
+      );
+
+      // Never reset an existing Pending or Submitted record.
+      if (existing) continue;
+
+      const recordKey = `${associate.AssociateLogin}|${todayIST}|${simId}`;
+
+      const payload = {
+        __metadata: { type: entityType },
+        Title: recordKey,
+        AssociateLogin: associate.AssociateLogin,
+        AssociateEmail: associate.AssociateEmail,
+        ManagerEmail: associate.ManagerEmail || '',
+        SubmissionDate: nowISO,
+        SubmissionTime: nowISO,
+        SubmissionStatus: 'Pending',
+        SIMID: simId,
+        ModelName: clean(item.modelName) || simId,
+        SIMLink: clean(item.simLink) || `https://issues.amazon.com/issues/${simId}`
+      };
+
+      await spRequest(
+        'POST',
+        `${SP_SITE}/_api/web/lists/getbytitle('${SP_SUBMISSION_LIST}')/items`,
+        {
+          'Content-Type': 'application/json;odata=verbose',
+          'X-RequestDigest': digest
+        },
+        payload
+      );
+
+      records.push({
+        AssociateLogin: associate.AssociateLogin,
+        SubmissionDate: nowISO,
+        SIMID: simId,
+        SubmissionStatus: 'Pending'
+      });
+
+      createdCount++;
+    }
+
+    return {
+      success: true,
+      created: createdCount,
+      total: items.length
+    };
+  }
+
+  async function logVerifiedSimToSharePoint(pending) {
+    if (!pending) {
+      return { success: true, skipped: true };
+    }
+
+    const isQueueItem = !!pending.queueSimId;
+
+    // Standalone Model Submission comments are not part of the queue tracker.
+    if (pending.mode !== 'daily' && !isQueueItem) {
+      return { success: true, skipped: true };
+    }
+
+    const now = new Date();
+    const nowISO = now.toISOString();
+    const todayIST = istDateKey(now);
+    const simId = clean(pending.queueSimId) || getSimId(pending.url);
+    const modelName = clean(pending.queueModelName) || clean(pending.modelName) || simId;
+    const simLink = clean(pending.queueSimLink) || clean(pending.simLink) || clean(pending.url) ||
+      `https://issues.amazon.com/issues/${simId}`;
+
+    if (!simId) {
+      throw new Error('Could not identify the SIM ID from the SIM link.');
+    }
+
+    const associate = await getSharePointAssociate();
+
+    const recordsData = await spRequest(
+      'GET',
+      `${SP_SITE}/_api/web/lists/getbytitle('${SP_SUBMISSION_LIST}')/items?$select=Id,Title,AssociateLogin,SubmissionDate,SIMID,SubmissionStatus&$top=5000`
+    );
+
+    const records = recordsData?.d?.results || [];
+    const existing = findSharePointSimRecord(
+      records,
+      associate.AssociateLogin,
+      todayIST,
+      simId
+    );
+
+    if (existing) {
+      const currentStatus = clean(
+        existing.SubmissionStatus?.Value ?? existing.SubmissionStatus
+      ).toLowerCase();
+
+      const { digest, entityType } = await getSharePointWriteInfo();
+
+      if (currentStatus === 'submitted') {
+        // Backfill model details on existing Submitted records as well.
+        const metadataPayload = {
+          __metadata: { type: entityType },
+          ModelName: modelName,
+          SIMLink: simLink
+        };
+
+        await spRequest(
+          'POST',
+          `${SP_SITE}/_api/web/lists/getbytitle('${SP_SUBMISSION_LIST}')/items(${existing.Id})`,
+          {
+            'Content-Type': 'application/json;odata=verbose',
+            'X-RequestDigest': digest,
+            'X-HTTP-Method': 'MERGE',
+            'IF-MATCH': '*'
+          },
+          metadataPayload
+        );
+
+        return {
+          success: true,
+          duplicate: true,
+          message: 'This SIM was already Submitted; model details were refreshed in SharePoint.'
+        };
+      }
+
+      const updatePayload = {
+        __metadata: { type: entityType },
+        SubmissionStatus: 'Submitted',
+        SubmissionTime: nowISO,
+        ModelName: modelName,
+        SIMLink: simLink
+      };
+
+      await spRequest(
+        'POST',
+        `${SP_SITE}/_api/web/lists/getbytitle('${SP_SUBMISSION_LIST}')/items(${existing.Id})`,
+        {
+          'Content-Type': 'application/json;odata=verbose',
+          'X-RequestDigest': digest,
+          'X-HTTP-Method': 'MERGE',
+          'IF-MATCH': '*'
+        },
+        updatePayload
+      );
+
+      return {
+        success: true,
+        duplicate: false,
+        message: 'SharePoint record updated to Submitted.'
+      };
+    }
+
+    // A queue item must already have a Pending record from Start Queue.
+    if (isQueueItem) {
+      throw new Error(
+        `No Pending SharePoint record was found for ${simId} today. Please contact your SIMSync owner before retrying.`
+      );
+    }
+
+    // Preserve the existing standalone Daily Update logging behaviour.
+    const { digest, entityType } = await getSharePointWriteInfo();
     const recordKey = `${associate.AssociateLogin}|${todayIST}|${simId}`;
 
     const payload = {
@@ -717,7 +901,9 @@ function openQueueItem(item) {
       SubmissionDate: nowISO,
       SubmissionTime: nowISO,
       SubmissionStatus: 'Submitted',
-      SIMID: simId
+      SIMID: simId,
+      ModelName: modelName,
+      SIMLink: simLink
     };
 
     await spRequest(
@@ -793,74 +979,61 @@ function openQueueItem(item) {
   // ---------------------------------------------------------
 
   async function finalizeVerifiedComment(pending, statusCallback) {
-    if (pending.mode === 'daily') {
-      try {
+    try {
+      let result = { success: true, skipped: true };
+
+      if (pending.mode === 'daily' || pending.queueSimId) {
         statusCallback(
-          'Comment verified in SIM activity. Logging your daily update to SharePoint...'
+          pending.mode === 'daily'
+            ? 'Comment verified in SIM activity. Updating your SharePoint record...'
+            : 'Model Submission verified in SIM activity. Updating your SharePoint record...'
         );
 
-        const result = await logDailyUpdateToSharePoint(pending);
-
-        if (pending.queueSimId) {
-          completeQueueItem(pending.queueSimId);
-        } else {
-          GM_setValue(DAILY_KEY, {
-            date: dateKey(),
-            completed: true,
-            reminderShown: true
-          });
-        }
-
-        GM_deleteValue(KEY);
-
-        if (bubble) updateBubble();
-
-        const queue = getQueue();
-        const remaining = queue?.active
-          ? queue.items.filter(item => item.status !== 'completed').length
-          : 0;
-
-        statusCallback(
-          result.duplicate
-            ? `SIM comment verified. A SharePoint record already exists.${remaining ? ` ${remaining} model(s) remain in the queue.` : ''}`
-            : `Success! SIM comment verified and SharePoint record saved.${remaining ? ` ${remaining} model(s) remain in the queue.` : ''}`
-        );
-
-        return true;
-      } catch (error) {
-        pending.confirmed = true;
-        pending.confirmedAt = pending.confirmedAt || new Date().toISOString();
-
-        GM_setValue(KEY, pending);
-
-        statusCallback(
-          `Your SIM comment is confirmed, but SharePoint logging failed: ${error.message} Click the verification button again to retry logging. Do not repost the comment.`
-        );
-
-        return false;
+        result = await logVerifiedSimToSharePoint(pending);
       }
+
+      if (pending.queueSimId) {
+        completeQueueItem(pending.queueSimId);
+      } else if (pending.mode === 'daily') {
+        GM_setValue(DAILY_KEY, {
+          date: dateKey(),
+          completed: true,
+          reminderShown: true
+        });
+      }
+
+      GM_deleteValue(KEY);
+
+      if (bubble) updateBubble();
+
+      const queue = getQueue();
+      const remaining = queue?.active
+        ? queue.items.filter(item => item.status !== 'completed').length
+        : 0;
+
+      const completionText = pending.mode === 'submission'
+        ? 'Model Submission verified successfully.'
+        : 'Daily SIM Update verified successfully.';
+
+      statusCallback(
+        result.duplicate
+          ? `SIM comment verified. This SIM was already marked Submitted in SharePoint.${remaining ? ` ${remaining} model(s) remain in the queue.` : ''}`
+          : `${completionText}${result.skipped ? '' : ' SharePoint marked it Submitted.'}${remaining ? ` ${remaining} model(s) remain in the queue.` : pending.queueSimId ? ' All selected models are complete!' : ''}`
+      );
+
+      return true;
+    } catch (error) {
+      pending.confirmed = true;
+      pending.confirmedAt = pending.confirmedAt || new Date().toISOString();
+
+      GM_setValue(KEY, pending);
+
+      statusCallback(
+        `Your SIM comment is confirmed, but SharePoint logging failed: ${error.message} Click the verification button again to retry logging. Do not repost the comment.`
+      );
+
+      return false;
     }
-
-
-if (pending.queueSimId) {
-  completeQueueItem(pending.queueSimId);
-}
-
-GM_deleteValue(KEY);
-
-if (bubble) updateBubble();
-
-const queue = getQueue();
-const remaining = queue?.active
-  ? queue.items.filter(item => item.status !== 'completed').length
-  : 0;
-
-statusCallback(
-  `Model Submission verified successfully.${remaining ? ` ${remaining} model(s) remain in the queue.` : ' All selected models are complete!'}`
-);
-
-return true;
-
   }
 
   // ---------------------------------------------------------
@@ -1795,9 +1968,7 @@ return true;
 
     const text = getComment();
 
-    const queueItem = area.dataset.mode === 'daily'
-      ? queueItemForCurrentTask()
-      : null;
+    const queueItem = queueItemForCurrentTask();
 
     GM_setValue(KEY, {
       text,
@@ -1807,8 +1978,9 @@ return true;
       createdAt: Date.now(),
       postTriggered: false,
       confirmed: false,
-      queueSimId: queueItem?.simId || getSimId(url),
-      queueModelName: queueItem?.modelName || currentTask.model_name || ''
+      queueSimId: queueItem?.simId || '',
+      queueModelName: queueItem?.modelName || currentTask.model_name || '',
+      queueSimLink: queueItem?.simLink || currentTask.sim_link || url || ''
     });
 
     const tab = window.open(url, '_blank');
